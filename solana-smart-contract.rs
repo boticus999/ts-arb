@@ -82,58 +82,80 @@ pub mod multihop_swap {
     pub fn execute_multihop_swap(
         ctx: Context<ExecuteMultihopSwap>,
         path: Vec<SwapInstruction>,
-        min_output_amount: u64,
+        route_params: RouteParameters,
     ) -> Result<()> {
+        // Проверка дедлайна
+        let clock = Clock::get()?;
+        require!(
+            clock.unix_timestamp <= route_params.deadline,
+            SwapError::DeadlineExceeded
+        );
+
+        // Проверяем кэш цен
+        let price_cache = &ctx.accounts.price_cache;
+        require!(
+            price_cache.is_valid(clock.unix_timestamp),
+            SwapError::InvalidPriceData
+        );
+
         let user = &ctx.accounts.user;
         let token_program = &ctx.accounts.token_program;
         let accounts_iter = &mut ctx.remaining_accounts.iter();
         
-        // Проверяем, что у нас есть хотя бы один свап в пути
         require!(!path.is_empty(), SwapError::EmptySwapPath);
         
-        // Получаем начальный баланс входного токена
         let input_token_account: Account<TokenAccount> = Account::try_from(&input_token_account)?;
         let initial_balance = input_token_account.amount;
-
         
         // Последовательно выполняем все свопы
         for swap_instruction in path.iter() {
             match swap_instruction.dex_type {
-                DexType::JupiterAggregator => {
-                    execute_jupiter_swap(accounts_iter, swap_instruction)?;
-                },
-                DexType::RaydiumAMM => {
-                    execute_raydium_amm_swap(accounts_iter, swap_instruction)?;
-                },
-                DexType::RaydiumCPMM => {
-                    execute_raydium_cpmm_swap(accounts_iter, swap_instruction)?;
-                },
-                DexType::RaydiumCLMM => {
-                    execute_raydium_clmm_swap(accounts_iter, swap_instruction)?;
-                },
-                DexType::MeteoraLMM => {
-                    execute_meteora_lmm_swap(accounts_iter, swap_instruction)?;
-                },
+                DexType::JupiterAggregator => execute_jupiter_swap(accounts_iter, swap_instruction)?,
+                DexType::RaydiumAMM => execute_raydium_amm_swap(accounts_iter, swap_instruction)?,
+                DexType::RaydiumCPMM => execute_raydium_cpmm_swap(accounts_iter, swap_instruction)?,
+                DexType::RaydiumCLMM => execute_raydium_clmm_swap(accounts_iter, swap_instruction)?,
+                DexType::MeteoraLMM => execute_meteora_lmm_swap(accounts_iter, swap_instruction)?,
             }
+
+            // Проверяем проскальзывание после каждого свопа
+            check_slippage(
+                swap_instruction.min_token_out_amount,
+                get_token_balance(&ctx.accounts.user_token_account)?,
+                route_params.slippage_tolerance,
+            )?;
         }
         
-        // Получаем конечный баланс токена (тот же что и первый, так как это арбитраж)
+        // Получаем конечный баланс
         let output_token_account = next_account_info(accounts_iter)?;
         let final_balance = token::accessor::amount(output_token_account)?;
         
-        // Проверяем, что арбитраж был профитным
+        // Проверяем прибыльность
         let profit = final_balance.checked_sub(initial_balance)
             .ok_or(SwapError::ArithmeticError)?;
             
+        let profit_usd = calculate_profit_in_usd(
+            profit,
+            &ctx.accounts.price_cache,
+            &ctx.accounts.user_token_account.mint
+        )?;
+
         require!(
-            profit >= min_output_amount,
-            SwapError::InsufficientOutputAmount
+            profit_usd >= route_params.min_profit_usd,
+            SwapError::InsufficientProfit
         );
+
+        // Обработка комиссий и рефералов
+        if let Some(referrer) = route_params.referrer {
+            process_referral_fee(ctx, referrer, profit)?;
+        }
+
+        emit!(SwapExecuted {
+            path_length: path.len() as u8,
+            profit_usd,
+            timestamp: clock.unix_timestamp,
+        });
         
-        // Здесь можно добавить логику для взятия комиссии, если необходимо
-        // ...
-        
-        msg!("Арбитражный свап выполнен успешно! Прибыль: {}", profit);
+        msg!("Арбитражный свап выполнен успешно! Прибыль: {} USD", profit_usd);
         
         Ok(())
     }
@@ -209,6 +231,51 @@ pub struct SwapInstruction {
     pub instruction_data: Vec<u8>, // Сериализованные данные инструкции
     pub token_in_amount: u64,      // Количество входящего токена
     pub min_token_out_amount: u64, // Минимальное количество токена на выходе
+}
+
+/// Структура для маршрутных параметров
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct RouteParameters {
+    pub slippage_tolerance: u16,  // В базисных пунктах (например, 50 = 0.5%)
+    pub deadline: i64,            // Unix timestamp
+    pub min_profit_usd: u64,     // Минимальный профит в USD (в decimal)
+    pub referrer: Option<Pubkey>, // Опциональный рефералльный адрес
+}
+
+/// Кэш цен токенов
+#[account]
+pub struct PriceCache {
+    pub last_update: i64,
+    pub prices: Vec<TokenPrice>,
+    pub validity_period: i64,  // Период валидности кэша в секундах
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct TokenPrice {
+    pub mint: Pubkey,
+    pub usd_price: u64,  // Цена в USD с 9 десятичными знаками
+    pub confidence: u16, // Уверенность в цене в базисных пунктах
+}
+
+impl PriceCache {
+    pub fn is_valid(&self, current_timestamp: i64) -> bool {
+        current_timestamp - self.last_update <= self.validity_period
+    }
+}
+
+/// События для мониторинга
+#[event]
+pub struct SwapExecuted {
+    pub path_length: u8,
+    pub profit_usd: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct SlippageExceeded {
+    pub expected_amount: u64,
+    pub actual_amount: u64,
+    pub dex_type: DexType,
 }
 
 /// Функции для выполнения свопов через разные протоколы
@@ -590,4 +657,25 @@ pub enum SwapError {
     
     #[msg("Пользователь не авторизован для данного действия")]
     Unauthorized,
+    
+    #[msg("Превышен дедлайн для свопа")]
+    DeadlineExceeded,
+    
+    #[msg("Недействительные данные о цене")]
+    InvalidPriceData,
+    
+    #[msg("Недостаточный профит для арбитража")]
+    InsufficientProfit,
+    
+    #[msg("Превышен лимит проскальзывания")]
+    SlippageExceeded,
+    
+    #[msg("Недостаточная ликвидность в пуле")]
+    InsufficientLiquidity,
+    
+    #[msg("Некорректный маршрут свопа")]
+    InvalidSwapRoute,
+    
+    #[msg("Ошибка при выполнении CPI")]
+    CPIError,
 }
