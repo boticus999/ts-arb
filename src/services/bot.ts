@@ -1,7 +1,7 @@
 import { Connection, Keypair } from '@solana/web3.js';
 import * as bs58 from 'bs58';
-import { findArbitrageOpportunities } from './services/jupiter.js';
-import { sendTelegramNotification } from './services/telegram.js';
+import { findArbitrageOpportunities } from './jupiter.js';
+import { sendTelegramNotification } from './telegram.js';
 
 // Инициализация подключения к Solana
 const connection = new Connection(process.env.RPC_ENDPOINT || 'https://api.mainnet-beta.solana.com');
